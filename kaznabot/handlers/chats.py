@@ -3,6 +3,7 @@
 У каждого чата свой отдельный учёт: участники, траты, обнуления и черновики привязаны к id чата.
 """
 
+import asyncio
 import logging
 
 from aiogram import Bot, F, Router
@@ -30,6 +31,11 @@ WELCOME = """\
 
 GROUPS = {ChatType.GROUP, ChatType.SUPERGROUP}
 
+# Telegram присылает о смене id два служебных сообщения почти одновременно, а aiogram обрабатывает их
+# параллельно. Без очереди второй перенос видел участников по старому id, когда первый уже их перенёс,
+# и удалял их как дубли. Переносы идут строго по одному.
+_migration_lock = asyncio.Lock()
+
 
 @router.my_chat_member(ChatMemberUpdatedFilter(JOIN_TRANSITION), F.chat.type.in_(GROUPS))
 async def on_bot_added(event: ChatMemberUpdated, bot: Bot, session: AsyncSession) -> None:
@@ -52,8 +58,9 @@ async def on_migrated_in(message: Message, old_id: int, bot: Bot, session: Async
 
 
 async def move_chat(old: int, new: int, bot: Bot, session: AsyncSession, assistant: Assistant) -> None:
-    moved = await repo.migrate_chat(session, old, new)
-    await session.commit()
+    async with _migration_lock:
+        moved = await repo.migrate_chat(session, old, new)
+        await session.commit()
     for thread_id in moved.cancelled_threads:
         await assistant.checkpointer.adelete_thread(thread_id)
     log.info("chat %s → %s: трат %d, закрыто черновиков %d", old, new, moved.expenses, len(moved.cancelled_threads))

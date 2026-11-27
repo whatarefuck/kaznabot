@@ -112,6 +112,8 @@ async def _member(session: AsyncSession, chat_id: int, user_id: int) -> Member |
 
 async def _absorb(session: AsyncSession, own: Member, other: Member) -> None:
     """Две записи об одном человеке в одном чате → одна: имя и участие в расчёте не теряются."""
+    if own.id == other.id:  # это одна и та же запись — удалять нельзя
+        return
     own.display_name = own.display_name or other.display_name
     own.active = own.active or other.active
     await session.delete(other)
@@ -373,11 +375,13 @@ async def migrate_chat(session: AsyncSession, old: int, new: int) -> ChatMove:
     Telegram присылает об этом два сообщения (в старый и в новый чат) в любом порядке,
     поэтому повторный вызов ничего не меняет.
     """
-    for m in list(await session.scalars(select(Member).where(Member.chat_id == old))):
+    # populate_existing: объекты в сессии могли загрузиться раньше и не знать, что их уже перенесли
+    q = select(Member).where(Member.chat_id == old).execution_options(populate_existing=True)
+    for m in list(await session.scalars(q)):
         own = await _member(session, new, m.user_id)
         if own is None:
             m.chat_id = new
-        else:  # человек уже успел написать в новый чат
+        elif own.id != m.id:  # человек уже успел написать в новый чат — две записи о нём сливаем в одну
             await _absorb(session, own, m)
     moved = 0
     for model in (Expense, Settlement, Exclusion, DinnerPoll):
