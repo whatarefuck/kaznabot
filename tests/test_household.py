@@ -8,7 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kaznabot import repo
 from kaznabot.config import Settings
 from kaznabot.db import make_sessionmaker
-from kaznabot.household import Rotation, RotationDraft, assign_cooks, next_monday, next_sunday, parse_rotation
+from kaznabot.household import (
+    Rotation,
+    RotationDraft,
+    assign_cooks,
+    next_monday,
+    next_sunday,
+    parse_rotation,
+    parse_tasks,
+    zone_labels,
+)
 from kaznabot.scheduler import Scheduler, last_weekly
 from tests.tg import CHAT, PETYA, SASHA, VASYA, Harness, msg, upd_ids
 
@@ -37,6 +46,18 @@ def test_rotation_with_more_zones_than_people() -> None:
     r = Rotation(anchor=SUN, zones=("Кух", "В", "Г"), people=(1, 2))
     assert r.by_person(SUN) == {1: ["Кух", "Г"], 2: ["В"]}
     assert r.by_person(SUN + timedelta(weeks=1)) == {1: ["В"], 2: ["Кух", "Г"]}
+
+
+def test_parse_tasks_and_labels() -> None:
+    zones = ["Кухня", "Ванная", "Коридор"]
+    assert parse_tasks(" ванная : помыть ванну, протереть зеркало;\nунитаз", zones) == (
+        "Ванная",
+        ["помыть ванну", "протереть зеркало", "унитаз"],
+    )
+    assert parse_tasks("Ванная помыть ванну", zones) == "пишите «Зона: дело, дело, …»"
+    assert zone_labels(zones) == {"Кухня": "Кух", "Ванная": "Ван", "Коридор": "Кор"}
+    assert zone_labels(["Комната 1", "Комната 2"]) == {"Комната 1": "Комната 1", "Комната 2": "Комната 2"}
+    assert zone_labels(["Кух", "В"]) == {"Кух": "Кух", "В": "В"}
 
 
 def test_parse_rotation() -> None:
@@ -113,29 +134,46 @@ async def join_all(h: Harness) -> None:
         await h.feed(msg(u, "/join"))
 
 
-async def test_duty_set_show_and_saturday_reminder(harness: Harness) -> None:
+async def test_duty_set_show_and_friday_reminder(harness: Harness) -> None:
     h = harness
     await join_all(h)
-    await h.feed(msg(VASYA, "/duty set 08.11.2026 Vasiliy — Кух, Pyotr — В, Alexander — Г"))
+    await h.feed(msg(VASYA, "/duty set 08.11.2026 Vasiliy — Кухня, Pyotr — Ванная, Alexander — Коридор"))
     reply = h.reply()
     assert "Ротация с 8 ноября сохранена, напоминания включены" in reply
-    assert "<pre>" in reply
+    assert "Кух — кухня, Ван — ванная, Кор — коридор" in reply  # в таблице короткие названия
+
+    await h.feed(msg(VASYA, "/duty tasks кухня: помыть полы, раковину; конфорки"))
+    assert "<b>Кухня</b>: помыть полы, раковину, конфорки" in h.reply()
+    await h.feed(msg(VASYA, "/duty tasks Ванная: протереть до блеска зеркало"))
+    await h.feed(msg(VASYA, "/duty note Комнаты каждый убирает сам"))
+    await h.feed(msg(VASYA, "/duty tasks Балкон: подмести"))
+    assert "зоны «Балкон» нет в ротации" in h.reply()
+    await h.feed(msg(VASYA, "/duty"))
+    assert "Напоминание пришлю в пятницу в 19:00" in h.reply()
+    assert "🛏 Комнаты каждый убирает сам" in h.reply()
 
     before = len(h.tg.sent_messages)
-    await scheduler(h, datetime(2026, 11, 7, 18, 59, tzinfo=MSK)).tick()  # ещё рано
+    await scheduler(h, datetime(2026, 11, 6, 18, 59, tzinfo=MSK)).tick()  # пятница, ещё рано
     assert sent_texts(h, before) == []
-    await scheduler(h, datetime(2026, 11, 7, 19, 1, tzinfo=MSK)).tick()
-    await scheduler(h, datetime(2026, 11, 7, 19, 2, tzinfo=MSK)).tick()  # второй раз не шлём
+    await scheduler(h, datetime(2026, 11, 6, 19, 1, tzinfo=MSK)).tick()
+    await scheduler(h, datetime(2026, 11, 7, 19, 1, tzinfo=MSK)).tick()  # в субботу второй раз не шлём
     reminders = sent_texts(h, before)
     assert len(reminders) == 1
-    assert "воскресенье, 8 ноября" in reminders[0]
-    assert "<b>Кух</b> — Vasiliy @vasya" in reminders[0]
+    text = reminders[0]
+    assert "<b>Дежурство в воскресенье, 8 ноября</b>" in text
+    assert "уже завтра" not in text
+    assert "<b>Кухня</b> — Vasiliy @vasya\n  • помыть полы\n  • раковину\n  • конфорки" in text
+    assert "<b>Ванная</b> — Pyotr @petya\n  • протереть до блеска зеркало" in text
+    assert "<b>Коридор</b> — Alexander @sasha\n\n🛏 Комнаты каждый убирает сам" in text
     # Через неделю кухня у следующего
-    await scheduler(h, datetime(2026, 11, 14, 19, 0, tzinfo=MSK)).tick()
-    assert "<b>Кух</b> — Pyotr @petya" in sent_texts(h, before)[-1]
-    # Бот лежал до воскресенья после обеда — напоминание уже не нужно
+    await scheduler(h, datetime(2026, 11, 13, 19, 0, tzinfo=MSK)).tick()
+    assert "<b>Кухня</b> — Pyotr @petya" in sent_texts(h, before)[-1]
+    # Бот лежал с пятницы до субботы — досылает с пометкой «уже завтра»
+    await scheduler(h, datetime(2026, 11, 21, 10, 0, tzinfo=MSK)).tick()
+    assert "<b>Дежурство в воскресенье, 22 ноября</b> — уже завтра" in sent_texts(h, before)[-1]
+    # Лежал до воскресенья после обеда — напоминание уже не нужно
     count = len(h.tg.sent_messages)
-    await scheduler(h, datetime(2026, 11, 22, 12, 30, tzinfo=MSK)).tick()
+    await scheduler(h, datetime(2026, 11, 29, 12, 30, tzinfo=MSK)).tick()
     assert len(h.tg.sent_messages) == count
 
 

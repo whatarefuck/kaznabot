@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 WEEKDAYS_SHORT = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+ON_WEEKDAY = ("в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу", "в воскресенье")
 MONTHS_GEN = (
     "января", "февраля", "марта", "апреля", "мая", "июня",
     "июля", "августа", "сентября", "октября", "ноября", "декабря",
@@ -97,6 +98,24 @@ def parse_rotation(text: str, today: date) -> RotationDraft | str:
     if len(pairs) < 2:
         return "нужно хотя бы два человека"
     return RotationDraft(anchor, pairs)
+
+
+def parse_tasks(text: str, zones: Sequence[str]) -> tuple[str, list[str]] | str:
+    """«Ванная: помыть ванну, протереть зеркало» → (зона, дела). Зона — одна из ротации, без учёта регистра."""
+    zone_said, sep, rest = text.partition(":")
+    if not sep:
+        return "пишите «Зона: дело, дело, …»"
+    zone = next((z for z in zones if z.lower() == zone_said.strip().lower()), None)
+    if zone is None:
+        return f"зоны «{zone_said.strip()}» нет в ротации — есть {', '.join(zones)}"
+    tasks = [t.strip() for t in re.split(r"[,;\n]+", rest) if t.strip()]
+    return zone, tasks
+
+
+def zone_labels(zones: Sequence[str], width: int = 3) -> dict[str, str]:
+    """Короткие подписи для таблицы: «Кухня» → «Кух», если сокращения не совпадают. Иначе — полные названия."""
+    short = {z: z[:width] for z in zones}
+    return short if len(set(short.values())) == len(zones) else {z: z for z in zones}
 
 
 # --- ужины ---

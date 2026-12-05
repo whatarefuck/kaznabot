@@ -58,17 +58,19 @@ class Scheduler:
             await self.dinner_deadlines(session, now)
 
     async def duty_reminders(self, session: AsyncSession, now: datetime) -> None:
-        sunday = last_weekly(now, SATURDAY, self.settings.duty_reminder_time).date() + timedelta(days=1)
+        weekday = self.settings.duty_reminder_weekday
+        reminded_on = last_weekly(now, weekday, self.settings.duty_reminder_time).date()
+        sunday = reminded_on + timedelta(days=6 - weekday)
         if now >= datetime.combine(sunday, DUTY_GRACE, tzinfo=now.tzinfo):
             return
         key = sunday.isoformat()
         for chat_id in await repo.chats_with(session, "duty_reminders"):
             if await repo.job_done(session, chat_id, "duty", key):
                 continue
-            await self._each(session, chat_id, "duty", self._remind(session, chat_id, sunday, key))
+            await self._each(session, chat_id, "duty", self._remind(session, chat_id, sunday, now.date(), key))
 
-    async def _remind(self, session: AsyncSession, chat_id: int, sunday: date, key: str) -> None:
-        if await send_duty_reminder(self.bot, session, chat_id, sunday):
+    async def _remind(self, session: AsyncSession, chat_id: int, sunday: date, today: date, key: str) -> None:
+        if await send_duty_reminder(self.bot, session, chat_id, sunday, today):
             repo.mark_job(session, chat_id, "duty", key)
             await session.commit()
 

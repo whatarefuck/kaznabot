@@ -1,6 +1,7 @@
 from datetime import time
 from zoneinfo import ZoneInfo
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,7 +38,9 @@ class Settings(BaseSettings):
     auto_parse_photos: bool = True
 
     # Расписание быта (время местное, см. timezone)
-    duty_reminder_time: time = time(19, 0)  # суббота: кто дежурит в воскресенье
+    # Напоминание о воскресной уборке: день недели (0 — понедельник … 4 — пятница, 5 — суббота) и время
+    duty_reminder_weekday: int = Field(default=4, ge=0, le=5)
+    duty_reminder_time: time = time(19, 0)
     dinner_poll_time: time = time(12, 0)  # суббота: голосование «кто когда готовит ужин»
     dinner_deadline_time: time = time(13, 0)  # понедельник: итог голосования
 

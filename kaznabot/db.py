@@ -157,6 +157,8 @@ class DutyRoster(Base):
     anchor: Mapped[date] = mapped_column(Date)
     zones: Mapped[list[str]] = mapped_column(JSON)
     people: Mapped[list[int]] = mapped_column(JSON)  # users.id
+    tasks: Mapped[dict[str, list[str]] | None] = mapped_column(JSON)  # зона → что в неё входит
+    note: Mapped[str | None] = mapped_column(String(256))  # строка в конце напоминания: «комнаты каждый сам»
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
@@ -215,7 +217,10 @@ def make_engine(url: str) -> AsyncEngine:
 
 
 # Колонки, добавленные после первого выпуска: create_all новые колонки в старые таблицы не добавляет
-ADDED_COLUMNS = {"expenses": {"purchased_on": "DATE"}}
+ADDED_COLUMNS = {
+    "expenses": {"purchased_on": "DATE"},
+    "duty_rosters": {"tasks": "JSON", "note": "VARCHAR(256)"},
+}
 
 
 async def create_tables(engine: AsyncEngine) -> None:

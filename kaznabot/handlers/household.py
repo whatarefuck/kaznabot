@@ -18,6 +18,7 @@ from kaznabot.ai.schemas import name_matches
 from kaznabot.config import Settings
 from kaznabot.db import DinnerPoll, DutyRoster, User, utcnow
 from kaznabot.household import (
+    ON_WEEKDAY,
     WEEKDAYS_SHORT,
     Rotation,
     assign_cooks,
@@ -25,8 +26,10 @@ from kaznabot.household import (
     next_monday,
     next_sunday,
     parse_rotation,
+    parse_tasks,
     rotate,
     week_range,
+    zone_labels,
 )
 
 log = logging.getLogger(__name__)
@@ -35,12 +38,21 @@ router = Router(name="household")
 SHOW_WEEKS = 4
 CANT = "Не смогу на этой неделе"
 
-DUTY_HELP = """\
+
+def reminder_when(settings: Settings) -> str:
+    return f"{ON_WEEKDAY[settings.duty_reminder_weekday]} в {settings.duty_reminder_time:%H:%M}"
+
+
+def duty_help(settings: Settings) -> str:
+    return f"""\
 🧹 <b>Дежурства</b>
 /duty — кто что убирает в ближайшие воскресенья
-<code>/duty set 08.11 Данил — Кух, Искандар — В, …</code> — задать ротацию: кто какую зону \
+<code>/duty set 06.12 Арслан — Кухня, Данил — Ванная, …</code> — задать ротацию: кто какую зону \
 убирает в это воскресенье; дальше зоны переходят по кругу к следующему по списку
-/duty on · /duty off — напоминание в субботу вечером"""
+<code>/duty tasks Кухня: помыть полы, раковину</code> — что входит в зону
+<code>/duty note Комнаты каждый убирает сам</code> — строка в конце напоминания (<code>/duty note -</code> — убрать)
+/duty on · /duty off — напоминание {reminder_when(settings)}"""
+
 
 DINNER_HELP = """\
 🍽 <b>Ужины</b>
@@ -83,25 +95,29 @@ def as_rotation(roster: DutyRoster) -> Rotation:
 # --- дежурства ---
 
 
-async def duty_reminder_text(session: AsyncSession, chat_id: int, roster: DutyRoster, sunday: date) -> str:
+async def duty_reminder_text(session: AsyncSession, chat_id: int, roster: DutyRoster, sunday: date, today: date) -> str:
     rotation = as_rotation(roster)
     names, users = await people_info(session, chat_id, set(rotation.people))
-    lines = [f"🧹 <b>Завтра дежурство</b> — воскресенье, {human_date(sunday)}", ""]
-    for person, zones in rotation.by_person(sunday).items():
-        if zones:
-            lines.append(f"• <b>{escape(' + '.join(zones))}</b> — {mention(person, names, users)}")
+    soon = {0: " — сегодня", 1: " — уже завтра"}.get((sunday - today).days, "")
+    lines = [f"🧹 <b>Дежурство в воскресенье, {human_date(sunday)}</b>{soon}"]
+    tasks = roster.tasks or {}
+    for zone, person in rotation.week(sunday):
+        lines.append(f"\n<b>{escape(zone)}</b> — {mention(person, names, users)}")
+        lines += [f"  • {escape(task)}" for task in tasks.get(zone, [])]
+    if roster.note:
+        lines.append(f"\n🛏 {escape(roster.note)}")
     free = [p for p, zones in rotation.by_person(sunday).items() if not zones]
     if free:
         lines.append(f"\nОтдыхают: {', '.join(escape(names.get(p, '?')) for p in free)}")
-    lines.append("\nВесь график — /duty")
+    lines.append("Весь график — /duty")
     return "\n".join(lines)
 
 
-async def send_duty_reminder(bot: Bot, session: AsyncSession, chat_id: int, sunday: date) -> bool:
+async def send_duty_reminder(bot: Bot, session: AsyncSession, chat_id: int, sunday: date, today: date) -> bool:
     roster = await repo.roster_of(session, chat_id)
     if roster is None:
         return False
-    await bot.send_message(chat_id, await duty_reminder_text(session, chat_id, roster, sunday))
+    await bot.send_message(chat_id, await duty_reminder_text(session, chat_id, roster, sunday, today))
     return True
 
 
@@ -110,7 +126,9 @@ async def duty_table(session: AsyncSession, chat_id: int, roster: DutyRoster, fi
     rotation = as_rotation(roster)
     names, _ = await people_info(session, chat_id, set(rotation.people))
     sundays = [first + timedelta(weeks=w) for w in range(weeks)]
-    cells = {s: rotation.by_person(s) for s in sundays}
+    # В таблице — короткие названия зон, чтобы она помещалась на экран телефона
+    label = zone_labels(rotation.zones)
+    cells = {s: {p: [label[z] for z in zones] for p, zones in rotation.by_person(s).items()} for s in sundays}
     heads = [f"{s.day}.{s.month:02d}" for s in sundays]
     name_w = max(len(names.get(p, "?")) for p in rotation.people)
     cols = [
@@ -123,7 +141,17 @@ async def duty_table(session: AsyncSession, chat_id: int, roster: DutyRoster, fi
         rows.append(
             names.get(p, "?").ljust(name_w) + "  " + "  ".join(z.ljust(w) for z, w in zip(zones, cols, strict=True))
         )
-    return "<pre>" + escape("\n".join(r.rstrip() for r in rows)) + "</pre>"
+    table = "<pre>" + escape("\n".join(r.rstrip() for r in rows)) + "</pre>"
+    legend = [f"{escape(short)} — {escape(zone.lower())}" for zone, short in label.items() if short != zone]
+    return table + ("\n" + ", ".join(legend) if legend else "")
+
+
+def duty_tasks_text(roster: DutyRoster) -> str:
+    tasks = roster.tasks or {}
+    lines = [f"<b>{escape(z)}</b>: {escape(', '.join(tasks[z]))}" for z in roster.zones if tasks.get(z)]
+    if roster.note:
+        lines.append(f"🛏 {escape(roster.note)}")
+    return "\n".join(lines)
 
 
 async def match_people(session: AsyncSession, chat_id: int, said: list[str]) -> list[int] | str:
@@ -149,20 +177,40 @@ async def cmd_duty(message: Message, command: CommandObject, session: AsyncSessi
     feats = await repo.features(session, chat_id)
     roster = await repo.roster_of(session, chat_id)
 
-    if arg.lower() in ("on", "off"):
-        if arg.lower() == "on" and roster is None:
-            await message.reply("Сначала задайте ротацию.\n\n" + DUTY_HELP)
+    word, _, rest = arg.partition(" ")
+    word = word.lower()
+    if word in ("on", "off"):
+        if word == "on" and roster is None:
+            await message.reply("Сначала задайте ротацию.\n\n" + duty_help(settings))
             return
-        feats.duty_reminders = arg.lower() == "on"
+        feats.duty_reminders = word == "on"
         await session.commit()
-        state = "буду напоминать в субботу вечером" if feats.duty_reminders else "напоминания выключены"
+        state = f"буду напоминать {reminder_when(settings)}" if feats.duty_reminders else "напоминания выключены"
         await message.reply(f"🧹 Дежурства: {state}.")
         return
 
-    if arg.lower().startswith("set"):
-        draft = parse_rotation(arg[3:], today)
+    if word in ("tasks", "note"):
+        if roster is None:
+            await message.reply("Сначала задайте ротацию.\n\n" + duty_help(settings))
+            return
+        if word == "note":
+            roster.note = None if rest.strip() in ("", "-") else rest.strip()[:256]
+        else:
+            parsed = parse_tasks(rest, roster.zones)
+            if isinstance(parsed, str):
+                await message.reply(f"🤔 {escape(parsed)}.\n\n{duty_help(settings)}")
+                return
+            zone, tasks = parsed
+            # Новый словарь, а не правка старого: иначе SQLAlchemy не заметит изменение JSON
+            roster.tasks = {**(roster.tasks or {}), zone: tasks}
+        await session.commit()
+        await message.reply("✅ Сохранил. Так будет в напоминании:\n\n" + (duty_tasks_text(roster) or "дела не заданы"))
+        return
+
+    if word == "set":
+        draft = parse_rotation(rest, today)
         if isinstance(draft, str):
-            await message.reply(f"🤔 {escape(draft)}.\n\n{DUTY_HELP}")
+            await message.reply(f"🤔 {escape(draft)}.\n\n{duty_help(settings)}")
             return
         people = await match_people(session, chat_id, [who for who, _ in draft.pairs])
         if isinstance(people, str):
@@ -178,12 +226,18 @@ async def cmd_duty(message: Message, command: CommandObject, session: AsyncSessi
         return
 
     if roster is None:
-        await message.reply("Ротации пока нет.\n\n" + DUTY_HELP)
+        await message.reply("Ротации пока нет.\n\n" + duty_help(settings))
         return
     first = max(next_sunday(today), roster.anchor)
     table = await duty_table(session, chat_id, roster, first, SHOW_WEEKS)
-    state = "в субботу вечером пришлю напоминание" if feats.duty_reminders else "напоминания выключены (/duty on)"
-    await message.reply(f"🧹 <b>Дежурства по воскресеньям</b>\n\n{table}\n{state}")
+    what = duty_tasks_text(roster)
+    state = (
+        f"Напоминание пришлю {reminder_when(settings)}."
+        if feats.duty_reminders
+        else "Напоминания выключены (/duty on)."
+    )
+    parts = [f"🧹 <b>Дежурства по воскресеньям</b>\n\n{table}", what, state]
+    await message.reply("\n\n".join(p for p in parts if p))
 
 
 # --- ужины ---
